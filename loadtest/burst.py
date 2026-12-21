@@ -11,6 +11,7 @@ import os
 import random
 import sys
 import time
+import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -63,13 +64,22 @@ def main() -> int:
         base_url=args.url, timeout=30, headers={"X-API-Key": os.environ["JOBS_API_KEY"]},
         limits=httpx.Limits(max_connections=args.concurrency + 1))
 
+    submit_errors = Counter()
+
     def submit(job):
-        try:
-            response = client.post("/jobs", json=job)
-            response.raise_for_status()
-            return response.json()["jobId"]
-        except httpx.HTTPError as error:
-            return error
+        # Retrying with the same key is safe: the API returns the original job.
+        headers = {"Idempotency-Key": str(uuid.uuid4())}
+        for attempt in range(4):
+            try:
+                response = client.post("/jobs", json=job, headers=headers)
+                response.raise_for_status()
+                return response.json()["jobId"]
+            except httpx.HTTPStatusError as error:
+                submit_errors[f"HTTP {error.response.status_code}"] += 1
+            except httpx.HTTPError as error:
+                submit_errors[type(error).__name__] += 1
+            time.sleep(2 ** attempt)
+        return None
 
     def status_of(job_id):
         for attempt in range(3):
@@ -127,6 +137,7 @@ def main() -> int:
         "requested": len(jobs),
         "accepted": len(accepted),
         "rejected": len(jobs) - len(accepted),
+        "submitErrorsRetried": dict(submit_errors),
         "outcomes": dict(Counter(v["status"] for v in views)),
         "unexpectedOutcomes": len(wrong),
         "secondsToDrain": round(drained_after, 1),

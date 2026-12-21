@@ -4,7 +4,7 @@ A job platform on AWS. Clients submit work and get a tracking ID straight away. 
 the jobs, Lambda workers process them, and jobs that cannot succeed are kept in a dead-letter
 queue (DLQ) where they can be inspected, corrected and replayed.
 
-**Live demo:** _add `http://YOUR-IP:8000` here after deploying_
+**Live demo:** http://15.134.8.107:8000 (needs an API key; interactive API docs are at `/docs`)
 
 ## Architecture
 
@@ -151,9 +151,18 @@ always fail), waits for the queue to drain, and checks the outcome of every job.
 no job is lost and only the always-failing jobs are dead-lettered. Run it while nothing else is
 using the platform. The report and a queue-depth timeline (CSV) are saved in `results/`.
 
-| Run | Jobs | Seconds to drain | Peak waiting | Dead-lettered | Passed |
-|---|---|---|---|---|---|
-| _add your AWS results here_ | | | | | |
+Dropped connections are retried with the same `Idempotency-Key`, so a retry cannot create a second job.
+
+Results on AWS (Sydney, `t3.micro` API, 5 concurrent workers, 21 December 2026):
+
+| Run | Jobs sent | Accepted | Succeeded | Dead-lettered | Peak waiting in SQS | Seconds to drain | Passed |
+|---|---|---|---|---|---|---|---|
+| 1 | 1,000 | 996 | 946 | 50 | 568 | 49.8 | No |
+| 2 | 1,000 | 1,000 | 950 | 50 | 411 | 46.4 | Yes |
+
+In run 1, four submissions failed on the client side and the script did not retry them. The API logged
+no errors, and every accepted job finished as expected. Run 2 added the retries: 17 dropped
+connections were retried and no job was lost or duplicated.
 
 ## Remove everything
 
