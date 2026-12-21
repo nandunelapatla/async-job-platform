@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Async Job Platform</title>
+<style>
+  :root { color-scheme: light dark; --line: #8885; --accent: #2458c5; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 1080px; margin: 0 auto; padding: 24px 16px; }
+  h1 { font-size: 22px; margin: 0 0 16px; }
+  h2 { font-size: 16px; margin: 28px 0 8px; }
+  form { display: flex; flex-wrap: wrap; gap: 8px; }
+  input, select, button { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; }
+  #payload { flex: 1; min-width: 220px; font-family: ui-monospace, monospace; }
+  button { background: var(--accent); color: #fff; cursor: pointer; }
+  #counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin-top: 20px; }
+  #counts div { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font-size: 13px; }
+  #counts b { display: block; font-size: 24px; font-variant-numeric: tabular-nums; }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 8px; }
+  th, td { text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  code { font-size: 12px; }
+  #message { min-height: 24px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<h1>Async Job Platform</h1>
+<form id="login">
+  <input id="key" type="password" placeholder="API key" aria-label="API key" autocomplete="off" required>
+  <button>Connect</button>
+</form>
+<div id="message" role="status"></div>
+<main id="main" hidden>
+  <form id="submit">
+    <select id="type" aria-label="Job type"></select>
+    <input id="payload" aria-label="Payload (JSON)">
+    <button>Submit job</button>
+  </form>
+  <div id="counts"></div>
+  <h2>Dead-lettered jobs</h2>
+  <button id="replayAll" type="button">Replay up to 100</button>
+  <div class="scroll"><table id="dead"></table></div>
+  <h2>Jobs by status</h2>
+  <select id="status" aria-label="Status">
+    <option>SUCCEEDED</option><option>RUNNING</option><option>RETRYING</option>
+    <option>QUEUED</option><option>PENDING</option>
+  </select>
+  <div class="scroll"><table id="jobs"></table></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const examples = {
+  word_count: { text: "hello async world" }, slow_report: { seconds: 5 },
+  flaky: { failTimes: 1 }, always_fail: {},
+};
+let key = sessionStorage.getItem("apiKey") || "";
+
+async function api(path, method = "GET", body) {
+  const response = await fetch(path, {
+    method,
+    headers: { "X-API-Key": key, ...(body && { "Content-Type": "application/json" }) },
+    body: body && JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(typeof data.detail === "string" ? data.detail : `Request failed (${response.status})`);
+  }
+  return data;
+}
+
+function table(element, headings, rows) {
+  element.replaceChildren();
+  const head = element.insertRow();
+  for (const heading of headings) {
+    const cell = document.createElement("th");
+    cell.textContent = heading;
+    head.append(cell);
+  }
+  for (const row of rows) {
+    const line = element.insertRow();
+    for (const value of row) {
+      line.insertCell().append(value instanceof Node ? value : String(value ?? "–"));
+    }
+  }
+  if (!rows.length) element.insertRow().insertCell().append("None");
+}
+
+function code(text) {
+  const element = document.createElement("code");
+  element.textContent = text;
+  return element;
+}
+
+function replayButton(jobId) {
+  const button = document.createElement("button");
+  button.textContent = "Replay";
+  button.onclick = () => run(async () => {
+    await api(`/dlq/${jobId}/replay`, "POST");
+    return `Replaying ${jobId}`;
+  });
+  return button;
+}
+
+async function refresh() {
+  const [stats, dead, list] = await Promise.all([
+    api("/stats"), api("/dlq"), api(`/jobs?status=${$("status").value}`)]);
+  const tiles = { ...stats.jobs, "Queue: waiting": stats.queue.waiting,
+                  "Queue: in flight": stats.queue.inFlight, "DLQ messages": stats.queue.deadLetter };
+  $("counts").replaceChildren(...Object.entries(tiles).map(([name, count]) => {
+    const tile = document.createElement("div");
+    const number = document.createElement("b");
+    number.textContent = count;
+    tile.append(number, name);
+    return tile;
+  }));
+  table($("dead"), ["Job ID", "Type", "Attempts", "Reason", ""],
+    dead.jobs.map(j => [code(j.jobId), j.type, j.attempts, j.failureReason, replayButton(j.jobId)]));
+  table($("jobs"), ["Job ID", "Type", "Attempts", "Duration (ms)", "Queue wait (ms)", "Last error"],
+    list.jobs.map(j => [code(j.jobId), j.type, j.attempts, j.durationMs, j.queueWaitMs, j.failureReason]));
+}
+
+async function run(action) {
+  try {
+    $("message").textContent = (await action()) || "";
+    await refresh();
+  } catch (error) {
+    $("message").textContent = error.message;
+  }
+}
+
+async function connect() {
+  try {
+    await refresh();
+    sessionStorage.setItem("apiKey", key);
+    $("login").hidden = true;
+    $("main").hidden = false;
+    $("message").textContent = "";
+  } catch (error) {
+    $("message").textContent = error.message;
+  }
+}
+
+$("login").onsubmit = event => { event.preventDefault(); key = $("key").value; connect(); };
+$("type").append(...Object.keys(examples).map(name => new Option(name)));
+$("type").onchange = () => { $("payload").value = JSON.stringify(examples[$("type").value]); };
+$("type").onchange();
+$("submit").onsubmit = event => {
+  event.preventDefault();
+  run(async () => {
+    const job = await api("/jobs", "POST", { type: $("type").value, payload: JSON.parse($("payload").value || "{}") });
+    return `Submitted ${job.jobId}`;
+  });
+};
+$("replayAll").onclick = () => run(async () => `Replayed ${(await api("/dlq/replay", "POST")).replayed} jobs`);
+$("status").onchange = () => run(async () => "");
+setInterval(() => {
+  if (!$("main").hidden && !document.hidden) refresh().catch(e => { $("message").textContent = e.message; });
+}, 4000);
+if (key) connect();
+</script>
+</body>
+</html>

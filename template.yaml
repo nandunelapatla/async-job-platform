@@ -1,0 +1,318 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Asynchronous job platform with SQS, Lambda workers, DynamoDB and an API on EC2.
+
+Parameters:
+  RepoUrl:
+    Type: String
+    Description: Public HTTPS URL of the Git repo that EC2 downloads the API from
+    AllowedPattern: ^https://[A-Za-z0-9._/-]+$
+  ApiKey:
+    Type: String
+    NoEcho: true
+    Description: Key that clients send in the X-API-Key header (20+ letters, numbers, - or _)
+    AllowedPattern: ^[A-Za-z0-9_-]{20,100}$
+  ApiAllowedCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: IP range allowed to reach the API
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  WorkerMaxConcurrency:
+    Type: Number
+    Default: 5
+    MinValue: 2
+    MaxValue: 1000
+    Description: Most workers running at once. Keep below your account's Lambda concurrency limit
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Optional email address for alarms
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.13
+    CodeUri: src/
+    MemorySize: 256
+    LoggingConfig:
+      LogGroup: !Ref WorkerLogs
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref JobsTable
+        QUEUE_URL: !Ref JobQueue
+        DLQ_URL: !Ref DeadLetterQueue
+
+Resources:
+  # ---------- Queues and storage ----------
+  JobQueue:
+    Type: AWS::SQS::Queue
+    UpdateReplacePolicy: Delete
+    DeletionPolicy: Delete
+    Properties:
+      VisibilityTimeout: 360 # 6x the worker timeout, as AWS recommends
+      MessageRetentionPeriod: 345600 # 4 days
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    UpdateReplacePolicy: Delete
+    DeletionPolicy: Delete
+    Properties:
+      MessageRetentionPeriod: 1209600 # 14 days, the maximum
+
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    UpdateReplacePolicy: Delete
+    DeletionPolicy: Delete
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: jobId, AttributeType: S }
+        - { AttributeName: status, AttributeType: S }
+        - { AttributeName: updatedAt, AttributeType: N }
+      KeySchema:
+        - { AttributeName: jobId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: status-updatedAt
+          KeySchema:
+            - { AttributeName: status, KeyType: HASH }
+            - { AttributeName: updatedAt, KeyType: RANGE }
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes:
+              - type
+              - attempts
+              - maxAttempts
+              - replays
+              - failureReason
+              - createdAt
+              - queuedAt
+              - firstStartedAt
+              - finishedAt
+              - durationMs
+              - leaseOwner
+              - leaseUntil
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+
+  # ---------- Lambda ----------
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: worker.handler.lambda_handler
+      Timeout: 60
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt JobsTable.Arn
+            - Effect: Allow
+              Action: sqs:ChangeMessageVisibility
+              Resource: !GetAtt JobQueue.Arn
+            - Effect: Allow
+              Action: sqs:SendMessage
+              Resource: !GetAtt DeadLetterQueue.Arn
+      Events:
+        Jobs:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt JobQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: !Ref WorkerMaxConcurrency
+
+  ReconcilerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: worker.reconciler.lambda_handler
+      Timeout: 60
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt JobsTable.Arn
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub ${JobsTable.Arn}/index/*
+            - Effect: Allow
+              Action: sqs:SendMessage
+              Resource: !GetAtt JobQueue.Arn
+      Events:
+        EveryTwoMinutes:
+          Type: Schedule
+          Properties:
+            Schedule: rate(2 minutes)
+
+  WorkerLogs:
+    Type: AWS::Logs::LogGroup
+    UpdateReplacePolicy: Delete
+    DeletionPolicy: Delete
+    Properties:
+      RetentionInDays: 14
+
+  # ---------- API on EC2 (uses the account's default VPC) ----------
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Terminal access through Session Manager, so port 22 stays closed
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: jobs-api
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem]
+                Resource: !GetAtt JobsTable.Arn
+              - Effect: Allow
+                Action: dynamodb:Query
+                Resource: !Sub ${JobsTable.Arn}/index/*
+              - Effect: Allow
+                Action: [sqs:SendMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt JobQueue.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:ChangeMessageVisibility
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt DeadLetterQueue.Arn
+
+  ApiInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref ApiRole]
+
+  ApiSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Job API access on port 8000
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          CidrIp: !Ref ApiAllowedCidr
+
+  ApiInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref ApiInstanceProfile
+      SecurityGroupIds: [!GetAtt ApiSecurityGroup.GroupId]
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-api" }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          dnf install -y git python3.11 python3.11-pip
+          useradd --system --shell /sbin/nologin jobs
+          git clone --depth 1 "${RepoUrl}" /opt/jobs
+          python3.11 -m venv /opt/jobs-venv
+          /opt/jobs-venv/bin/pip install -r /opt/jobs/src/api/requirements.txt
+
+          install -m 600 /dev/null /etc/jobs-api.env
+          cat > /etc/jobs-api.env <<'ENV'
+          API_KEY=${ApiKey}
+          AWS_DEFAULT_REGION=${AWS::Region}
+          TABLE_NAME=${JobsTable}
+          QUEUE_URL=${JobQueue}
+          DLQ_URL=${DeadLetterQueue}
+          ENV
+
+          cat > /etc/systemd/system/jobs-api.service <<'UNIT'
+          [Unit]
+          Description=Async job API
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          User=jobs
+          WorkingDirectory=/opt/jobs/src
+          EnvironmentFile=/etc/jobs-api.env
+          ExecStart=/opt/jobs-venv/bin/uvicorn api.app:app --host 0.0.0.0 --port 8000 --workers 2
+          Restart=always
+          RestartSec=3
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          systemctl daemon-reload
+          systemctl enable --now jobs-api
+
+  ApiAddress:
+    Type: AWS::EC2::EIP
+    Properties:
+      InstanceId: !Ref ApiInstance
+
+  # ---------- Alarms ----------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      Subscription:
+        - { Protocol: email, Endpoint: !Ref AlarmEmail }
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Jobs are waiting in the dead-letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt DeadLetterQueue.QueueName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
+  BacklogAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The oldest job has waited more than 15 minutes
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions: [{ Name: QueueName, Value: !GetAtt JobQueue.QueueName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 900
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
+Outputs:
+  ApiUrl:
+    Description: Dashboard and API address (allow a few minutes for the first start)
+    Value: !Sub http://${ApiAddress.PublicIp}:8000
+  ApiInstanceId:
+    Value: !Ref ApiInstance
+  JobQueueUrl:
+    Value: !Ref JobQueue
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue
+  TableName:
+    Value: !Ref JobsTable
